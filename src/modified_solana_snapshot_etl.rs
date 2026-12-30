@@ -72,7 +72,7 @@ where
             if Self::is_snapshot_manifest_file(&path) {
                 snapshot_file = Some(entry);
                 break;
-            } else if Self::is_appendvec_file(&path) {
+            } else if parse_append_vec_path(&path).is_some() {
                 // TODO Support archives where AppendVecs precede snapshot manifests
                 return Err(SnapshotError::UnexpectedAppendVec);
             }
@@ -124,7 +124,7 @@ where
                     Ok(x) => x,
                     Err(e) => return Some(Err(e.into())),
                 };
-                let (slot, id) = path.file_name().and_then(parse_append_vec_name)?;
+                let (slot, id) = parse_append_vec_path(&path)?;
                 Some(self.process_entry(&mut entry, slot, id))
             })
     }
@@ -135,21 +135,8 @@ where
         slot: u64,
         id: u64,
     ) -> Result<(u64, u64, AppendVec)> {
-        let known_vecs = self
-            .accounts_db_fields
-            .0
-            .get(&slot)
-            .map(|v| &v[..])
-            .unwrap_or(&[]);
-        let known_vec = known_vecs.iter().find(|entry| entry.id == (id as usize));
-        let known_vec = match known_vec {
-            None => return Err(SnapshotError::UnexpectedAppendVec),
-            Some(v) => v,
-        };
-        let append_vec = AppendVec::new_from_reader(
-            entry,
-            known_vec.accounts_current_len,
-        )?;
+        let current_len = append_vec_len(&self.accounts_db_fields.0, slot, id, entry.size())?;
+        let append_vec = AppendVec::new_from_reader(entry, current_len)?;
         Ok((slot, id, append_vec))
     }
 
@@ -176,22 +163,71 @@ where
         };
         components.next().is_none() && slot_number_str_1 == slot_number_str_2
     }
+}
 
-    fn is_appendvec_file(path: &Path) -> bool {
-        let mut components = path.components();
-        if components.next() != Some(Component::Normal("accounts".as_ref())) {
-            return false;
-        }
-        let name = match components.next() {
-            Some(Component::Normal(c)) => c,
-            _ => return false,
-        };
-        components.next().is_none() && parse_append_vec_name(name).is_some()
+fn parse_append_vec_path(path: &Path) -> Option<(u64, u64)> {
+    let mut components = path.strip_prefix("accounts").ok()?.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(name)), None) => parse_append_vec_name(name),
+        _ => None,
     }
 }
 
 impl ArchiveSnapshotExtractor<File> {
     pub fn open(path: &Path) -> Result<Self> {
         Self::from_reader(File::open(path)?)
+    }
+}
+
+fn append_vec_len(
+    storages: &std::collections::HashMap<u64, Vec<SerializableAccountStorageEntry>>,
+    slot: u64,
+    id: u64,
+    file_size: u64,
+) -> Result<usize> {
+    // Agave 4.4+ writes an empty storage map and archives only the used bytes.
+    if storages.is_empty() {
+        return usize::try_from(file_size).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "AppendVec too large").into()
+        });
+    }
+
+    storages
+        .get(&slot)
+        .and_then(|entries| entries.iter().find(|entry| entry.id as u64 == id))
+        .map(|entry| entry.accounts_current_len)
+        .ok_or(SnapshotError::UnexpectedAppendVec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_accepts_append_vec_paths_under_accounts() {
+        assert_eq!(parse_append_vec_path(Path::new("accounts/42.7")), Some((42, 7)));
+        assert_eq!(parse_append_vec_path(Path::new("snapshots/42.7")), None);
+        assert_eq!(parse_append_vec_path(Path::new("accounts/sub/42.7")), None);
+    }
+
+    #[test]
+    fn empty_storage_map_uses_tar_size() {
+        assert_eq!(append_vec_len(&Default::default(), 42, 7, 512).unwrap(), 512);
+    }
+
+    #[test]
+    fn populated_storage_map_requires_matching_slot_and_id() {
+        let entry = SerializableAccountStorageEntry {
+            id: 7,
+            accounts_current_len: 200,
+        };
+        let storages = std::collections::HashMap::from([(42, vec![entry])]);
+        assert_eq!(append_vec_len(&storages, 42, 7, 512).unwrap(), 200);
+        for (slot, id) in [(41, 7), (42, 8)] {
+            assert!(matches!(
+                append_vec_len(&storages, slot, id, 512),
+                Err(SnapshotError::UnexpectedAppendVec)
+            ));
+        }
     }
 }
